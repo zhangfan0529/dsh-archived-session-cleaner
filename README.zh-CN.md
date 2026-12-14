@@ -23,7 +23,7 @@ github:zhangfan0529/dsh-archived-session-cleaner
 
 装完刷新一次页面。本地目录安装就填绝对路径，例如 `/Users/you/plugins/dsh-archived-session-cleaner`。
 
-需要 DeepSeek Harness 0.2.x + Web 界面。
+需要 DeepSeek Harness 0.3.x + Web 界面。
 
 ## 使用
 

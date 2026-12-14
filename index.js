@@ -199,17 +199,8 @@ async function collectPlan(ctx, requestedIds) {
   const snapshots = await persistence.list()
   const live = new Set((ctx.get('sessions')?.list() ?? []).map((session) => String(session.id)))
   const running = new Set()
-  const agents = ctx.get('agents')
-  if (agents !== undefined) {
-    for (const id of live) {
-      let status
-      try {
-        status = agents.get(id)?.status
-      } catch {
-        status = undefined
-      }
-      if (status === 'running') running.add(id)
-    }
+  for (const id of live) {
+    if (await isSessionRunning(ctx, id)) running.add(id)
   }
   const families = new Map()
   for (const target of targets) families.set(target, subagentDescendants(snapshots, [target]))
@@ -217,15 +208,35 @@ async function collectPlan(ctx, requestedIds) {
 }
 
 /**
+ * Whether a live Session still has work in flight.
+ *
+ * Asked the way archival admission asks: the composed `workspace/session-activity`
+ * providers report one entry per activity — a turn, an approval wait, an answer
+ * wait — only while work remains, so an empty answer means the Session is
+ * merely loaded. DSH 0.3.x still has no per-Session close API, so such a
+ * resident Session stays in memory until the app exits; removing its log
+ * underneath it could let a later flush write it back.
+ * @param ctx - plugin context.
+ * @param sessionId - live Session id.
+ * @returns whether work is still running; a failed query refuses conservatively.
+ */
+async function isSessionRunning(ctx, sessionId) {
+  try {
+    const activities = await ctx.waterfall('workspace/session-activity', { sessionId }, async () => [])
+    return Array.isArray(activities) && activities.length > 0
+  } catch {
+    return true
+  }
+}
+
+/**
  * Why a Session blocks its own deletion.
  *
  * Two states refuse a delete, and they are not the same thing: `running` when
- * the Session's Agent is inside a turn, `resident` when the Host merely keeps
- * the Session loaded in this process. DSH 0.2.x has no per-Session close API,
- * so a Session this app run opened — or archived while it was open — stays in
- * memory until the app exits. Removing the log underneath a loaded Session
- * could let a later flush write it back, so a resident Session is refused too;
- * the caller must restart the app to release it.
+ * the Session still has work in flight, `resident` when the Host merely keeps
+ * the Session loaded in this process. A resident Session is refused too because
+ * the Host holds its log in memory; the caller must restart the app to release
+ * it.
  * @param plan - the collected plan.
  * @param id - Session id.
  * @returns the blocking reason, or undefined when the log is free to remove.
@@ -417,6 +428,9 @@ export function apply(ctx) {
         webServer.register({
           kind: 'exact',
           path: ROUTE,
+          // The Client half posts from the authenticated page itself; the route
+          // authenticates nothing and is guarded by its own same-origin check.
+          auth: 'anonymous',
           handler: async (req, res) => {
             if (!sameOrigin(req)) {
               sendJson(res, 403, { ok: false, error: 'cross-origin request refused' })

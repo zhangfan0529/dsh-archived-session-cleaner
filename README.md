@@ -23,7 +23,7 @@ github:zhangfan0529/dsh-archived-session-cleaner
 
 Refresh the page afterwards. For a local checkout, paste its absolute path instead, e.g. `/Users/you/plugins/dsh-archived-session-cleaner`.
 
-Requires DeepSeek Harness 0.2.x with the Web UI.
+Requires DeepSeek Harness 0.3.x with the Web UI.
 
 ## Use
 
