@@ -51,7 +51,6 @@ window.__ModuleLoader__.load({
       'dialog.confirm': '永久删除',
       'dialog.running': '正在删除…',
       'dialog.loading': '正在检查…',
-      'dialog.done': '已删除 {n} 个归档会话。',
       'dialog.partial': '已删除 {n} 个；跳过 {s} 个，失败 {f} 个。',
       'dialog.close': '关闭',
       'dialog.failed': '删除失败：{message}',
@@ -71,7 +70,6 @@ window.__ModuleLoader__.load({
       'dialog.confirm': 'Delete permanently',
       'dialog.running': 'Deleting…',
       'dialog.loading': 'Checking…',
-      'dialog.done': 'Deleted {n} archived session(s).',
       'dialog.partial': 'Deleted {n}; skipped {s}, failed {f}.',
       'dialog.close': 'Close',
       'dialog.failed': 'Delete failed: {message}',
@@ -282,14 +280,6 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKeyDown)
       }, [closing])
 
-      React.useEffect(() => {
-        if (state.phase !== 'done') return
-        const result = state.result
-        if (result.skipped.length + result.failed.length > 0) return
-        const timer = setTimeout(() => store.close(), 1600)
-        return () => clearTimeout(timer)
-      }, [state])
-
       const confirm = async () => {
         setState({ phase: 'running' })
         try {
@@ -299,7 +289,14 @@ window.__ModuleLoader__.load({
           } catch {
             /* the sidebar still updates from the workspace frames */
           }
-          setState({ phase: 'done', result: payload.result })
+          const result = payload.result
+          // A clean delete needs no receipt: the row is already gone, so close
+          // at once instead of holding the dialog on a success note.
+          if (result.skipped.length + result.failed.length === 0) {
+            store.close()
+            return
+          }
+          setState({ phase: 'done', result })
         } catch (error) {
           setState({ phase: 'error', message: error instanceof Error ? error.message : String(error) })
         }
@@ -308,7 +305,6 @@ window.__ModuleLoader__.load({
       const preview = state.phase === 'ready' ? state.preview : undefined
       const nothingToDo = state.phase === 'ready' && preview.targets === 0
       const done = state.phase === 'done'
-      const partial = done && state.result.skipped.length + state.result.failed.length > 0
       const reasonLabel = (reason) =>
         reason === 'running'
           ? t('reason.running')
@@ -320,14 +316,14 @@ window.__ModuleLoader__.load({
       let notes = []
       let errorText = null
       if (done) {
-        description = partial
-          ? t('dialog.partial', { n: state.result.deleted.length, s: state.result.skipped.length, f: state.result.failed.length })
-          : t('dialog.done', { n: state.result.deleted.length })
-        if (partial) {
-          notes = [
-            [...state.result.skipped.map((entry) => `${entry.id} (${reasonLabel(entry.reason)})`), ...state.result.failed.map((entry) => `${entry.id} (${entry.error})`)].join('\n'),
-          ]
-        }
+        description = t('dialog.partial', {
+          n: state.result.deleted.length,
+          s: state.result.skipped.length,
+          f: state.result.failed.length,
+        })
+        notes = [
+          [...state.result.skipped.map((entry) => `${entry.id} (${reasonLabel(entry.reason)})`), ...state.result.failed.map((entry) => `${entry.id} (${entry.error})`)].join('\n'),
+        ]
       } else if (nothingToDo) {
         description = t('dialog.nothing')
       } else {
@@ -378,9 +374,7 @@ window.__ModuleLoader__.load({
       }
 
       const actions = []
-      if (done) {
-        if (partial) actions.push(action('close', t('dialog.close'), { onClick: close }))
-      } else if (nothingToDo || state.phase === 'error') {
+      if (done || nothingToDo || state.phase === 'error') {
         actions.push(action('close', t('dialog.close'), { onClick: close }))
       } else {
         actions.push(action('cancel', t('dialog.cancel'), { ref: cancelRef, onClick: close, disabled: closing }))
