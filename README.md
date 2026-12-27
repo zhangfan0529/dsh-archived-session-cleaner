@@ -2,14 +2,15 @@
 
 **English** · [中文](README.zh-CN.md)
 
-Permanently delete archived DeepSeek Harness sessions and their subagent logs.
+Permanently delete archived DeepSeek Harness sessions and their subagent and side-conversation logs.
 
 ![The permanent-delete confirmation dialog](assets/screenshot.png)
 
 ## Features
 
 - "Delete session permanently" in the `...` menu of an archived session
-- Removes the session log, its projection cache, and its subagent logs; the row leaves the sidebar
+- Uses DSH's own permanent deletion: stops and releases the session, removes its log, projection cache, and subagent logs; the row leaves the sidebar
+- Works on running or currently open archived sessions too — no restart needed
 - Archived sessions only, with a confirmation step; deletion is permanent
 - Optional agent tool, `delete_archived_sessions` — one Session ID per call
 
@@ -23,7 +24,7 @@ github:zhangfan0529/dsh-archived-session-cleaner
 
 Refresh the page afterwards. For a local checkout, paste its absolute path instead, e.g. `/Users/you/plugins/dsh-archived-session-cleaner`.
 
-Requires DeepSeek Harness 0.3.x with the Web UI.
+Requires DeepSeek Harness 0.4.x with the Web UI.
 
 ## Use
 
@@ -35,7 +36,7 @@ To let the agent delete one, send it the Session ID from "Copy Session ID" in th
 
 ## Notes
 
-- Archived sessions only. A session that is running, or still loaded in the current app run, is skipped — restart the app, then delete again
+- Archived sessions only
 - Deletion is permanent
 - Runs entirely on this machine: no network requests, no telemetry
 
@@ -43,7 +44,7 @@ To let the agent delete one, send it the Session ID from "Copy Session ID" in th
 
 - `$DSH_HOME/sessions/<project>/<sessionId>/` (the JSONL log)
 - `$DSH_HOME/storages/session_projcache/sessions/<sessionId>.json`
-- the subagent session logs recorded under it
+- the subagent and side-conversation logs recorded under it
 - its workspace entry and archive-set entry
 
 `$DSH_HOME` defaults to `~/.dsh`.

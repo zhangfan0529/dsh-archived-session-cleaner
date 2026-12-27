@@ -6,8 +6,8 @@
  * destructive-confirm dialog (title + close, description, footer buttons),
  * colored only from theme tokens so it follows light and dark mode.
  *
- * The Host route owns the deletion; the workspace registry frames and a
- * Session-list refresh keep the sidebar honest afterwards.
+ * The Host route owns the deletion; the removed-session event it forwards
+ * keeps the sidebar honest afterwards.
  */
 window.__ModuleLoader__.load({
   id: '@local/dsh-archived-session-cleaner',
@@ -41,17 +41,13 @@ window.__ModuleLoader__.load({
       'menu.delete': '永久删除会话',
       'dialog.title': '永久删除归档会话？',
       'dialog.single': '“{title}”将被永久删除。此操作无法撤销。',
-      'dialog.subagents': '同时删除 {m} 个子智能体会话日志。',
-      'dialog.liveRunning': '其中 {n} 个正在运行，会被跳过。',
-      'dialog.resident': '其中 {n} 个仍在本机内存中，已跳过；重启 App 后可删除。',
-      'reason.running': '正在运行',
-      'reason.resident': '仍在内存中，重启 App 后可删除',
+      'dialog.subagents': '同时删除 {m} 个子智能体和侧边对话日志。',
       'dialog.nothing': '没有可删除的归档会话。',
       'dialog.cancel': '取消',
       'dialog.confirm': '永久删除',
       'dialog.running': '正在删除…',
       'dialog.loading': '正在检查…',
-      'dialog.partial': '已删除 {n} 个；跳过 {s} 个，失败 {f} 个。',
+      'dialog.partial': '已删除 {n} 个；失败 {f} 个。',
       'dialog.close': '关闭',
       'dialog.failed': '删除失败：{message}',
     }
@@ -60,17 +56,13 @@ window.__ModuleLoader__.load({
       'menu.delete': 'Delete session permanently',
       'dialog.title': 'Permanently delete archived session?',
       'dialog.single': '“{title}” will be permanently deleted. This cannot be undone.',
-      'dialog.subagents': '{m} subagent session log(s) will be deleted too.',
-      'dialog.liveRunning': '{n} of them are running and will be skipped.',
-      'dialog.resident': '{n} of them are still loaded in this app run and were skipped; restart the app to delete them.',
-      'reason.running': 'running',
-      'reason.resident': 'still loaded — restart the app to delete',
+      'dialog.subagents': '{m} subagent or side-conversation log(s) will be deleted too.',
       'dialog.nothing': 'There is no archived session to delete.',
       'dialog.cancel': 'Cancel',
       'dialog.confirm': 'Delete permanently',
       'dialog.running': 'Deleting…',
       'dialog.loading': 'Checking…',
-      'dialog.partial': 'Deleted {n}; skipped {s}, failed {f}.',
+      'dialog.partial': 'Deleted {n}; failed {f}.',
       'dialog.close': 'Close',
       'dialog.failed': 'Delete failed: {message}',
     }
@@ -219,13 +211,13 @@ window.__ModuleLoader__.load({
     }
 
     /** The modal: one request at a time, keyed so its state dies with the request. */
-    function PurgeDialog({ store, t, refreshSessions }) {
+    function PurgeDialog({ store, t }) {
       const request = React.useSyncExternalStore(store.subscribe, store.get)
       if (request === null) return null
-      return h(PurgeForm, { key: request.key, request, store, t, refreshSessions })
+      return h(PurgeForm, { key: request.key, request, store, t })
     }
 
-    function PurgeForm({ request, store, t, refreshSessions }) {
+    function PurgeForm({ request, store, t }) {
       const [state, setState] = React.useState({ phase: 'loading' })
       const dialogRef = React.useRef(null)
       const cancelRef = React.useRef(null)
@@ -284,15 +276,10 @@ window.__ModuleLoader__.load({
         setState({ phase: 'running' })
         try {
           const payload = await callHost('delete', [request.sessionId])
-          try {
-            refreshSessions()
-          } catch {
-            /* the sidebar still updates from the workspace frames */
-          }
           const result = payload.result
           // A clean delete needs no receipt: the row is already gone, so close
           // at once instead of holding the dialog on a success note.
-          if (result.skipped.length + result.failed.length === 0) {
+          if (result.failed.length === 0) {
             store.close()
             return
           }
@@ -305,12 +292,6 @@ window.__ModuleLoader__.load({
       const preview = state.phase === 'ready' ? state.preview : undefined
       const nothingToDo = state.phase === 'ready' && preview.targets === 0
       const done = state.phase === 'done'
-      const reasonLabel = (reason) =>
-        reason === 'running'
-          ? t('reason.running')
-          : reason === 'resident' || reason === 'live'
-            ? t('reason.resident')
-            : reason
 
       let description
       let notes = []
@@ -318,11 +299,10 @@ window.__ModuleLoader__.load({
       if (done) {
         description = t('dialog.partial', {
           n: state.result.deleted.length,
-          s: state.result.skipped.length,
           f: state.result.failed.length,
         })
         notes = [
-          [...state.result.skipped.map((entry) => `${entry.id} (${reasonLabel(entry.reason)})`), ...state.result.failed.map((entry) => `${entry.id} (${entry.error})`)].join('\n'),
+          state.result.failed.map((entry) => `${entry.id} (${entry.error})`).join('\n'),
         ]
       } else if (nothingToDo) {
         description = t('dialog.nothing')
@@ -331,15 +311,7 @@ window.__ModuleLoader__.load({
         if (state.phase === 'loading') notes = [t('dialog.loading')]
         else if (state.phase === 'running') notes = [t('dialog.running')]
         else if (state.phase === 'ready') {
-          if (preview.subagents > 0) notes.push(t('dialog.subagents', { m: preview.subagents }))
-          const running = preview.running ?? 0
-          const resident = preview.resident ?? 0
-          const legacyLive = preview.live ?? 0
-          if (running > 0) notes.push(t('dialog.liveRunning', { n: running }))
-          if (resident > 0) notes.push(t('dialog.resident', { n: resident }))
-          // A Host that predates the split reports one `live` count; after the
-          // app restarts the two reasons arrive separately.
-          if (resident === 0 && running === 0 && legacyLive > 0) notes.push(t('dialog.resident', { n: legacyLive }))
+          if (preview.descendants > 0) notes.push(t('dialog.subagents', { m: preview.descendants }))
         } else if (state.phase === 'error') {
           errorText = t('dialog.failed', { message: state.message })
         }
@@ -431,30 +403,6 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /**
-     * Headless repair: when the archive set shrinks, the Session catalog may
-     * still carry a row whose log is already gone (the agent tool can delete
-     * without opening this dialog). Re-pull the catalog once.
-     */
-    function CatalogRepair({ useWorkspaces, refreshSessions }) {
-      const archived = useWorkspaces((state) => state.archivedSessionIds)
-      const previous = React.useRef(archived)
-      React.useEffect(() => {
-        const before = previous.current
-        previous.current = archived
-        if (before.length <= archived.length) return undefined
-        const timer = setTimeout(() => {
-          try {
-            refreshSessions()
-          } catch {
-            /* a failed pull leaves the next reconnect to repair the catalog */
-          }
-        }, 0)
-        return () => clearTimeout(timer)
-      }, [archived])
-      return null
-    }
-
     function installStyles() {
       const style = document.createElement('style')
       style.dataset.plugin = '@local/dsh-archived-session-cleaner'
@@ -466,7 +414,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'sessions'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => installStyles(), 'archived-session-cleaner:styles')
         ctx.effect(() => ctx.locale.register(NS, 'zh', zh), 'archived-session-cleaner:zh')
@@ -474,10 +422,6 @@ window.__ModuleLoader__.load({
         const t = ctx.locale.bind(NS)
         const store = createRequestStore()
         const open = (request) => store.open(request)
-        const refreshSessions = () => {
-          const sessions = ctx.sessions
-          if (sessions !== undefined && typeof sessions.refresh === 'function') sessions.refresh()
-        }
 
         ctx.slots.inject('sidebar.workspaces.session.menu.item', () =>
           ctx.slots.register(
@@ -489,14 +433,7 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register(
             { name: 'shell.overlay', id: 'archived-session-cleaner:dialog', order: 800 },
-            () => h(PurgeDialog, { store, t, refreshSessions }),
-          ),
-        )
-
-        ctx.slots.inject('shell.overlay', () =>
-          ctx.slots.register(
-            { name: 'shell.overlay', id: 'archived-session-cleaner:repair', order: 810 },
-            (props) => h(CatalogRepair, { ...props, refreshSessions }),
+            () => h(PurgeDialog, { store, t }),
           ),
         )
       },

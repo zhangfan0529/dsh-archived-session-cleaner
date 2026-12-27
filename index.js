@@ -1,18 +1,17 @@
 /**
  * Archived Session Cleaner — Host half.
  *
- * DSH keeps archived Sessions as ordinary stored logs and has no
- * Session-delete API, so this plugin owns the operation: it removes a
- * Session's stored log directory and projection-cache entry, detaches the
- * Session from Workspace accounting, and drops it from the registry-global
- * archive set. Subagent logs recorded beneath a deleted Session are part of
- * that Session's work and are removed with it; forks and other Sessions are
- * never touched.
+ * DSH 0.4 ships permanent Session deletion on the Workspace registry
+ * (`workspaceRegistry.deleteSession`): it stops and releases live Sessions,
+ * removes the stored history of the Session and its subagent and
+ * side-conversation descendants, and drops every registry reference. This
+ * plugin adds the archive-only guard, a confirmation UI, projection-cache
+ * cleanup and the `delete_archived_sessions` agent tool over that operation.
  *
  * The same operation backs two callers: the sidebar UI (through the
  * package-owned HTTP route) and the `delete_archived_sessions` agent tool.
  */
-import { readdir, rm, stat } from 'node:fs/promises'
+import { rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -33,15 +32,6 @@ function harnessHome() {
 }
 
 /**
- * The JSONL persistence root (`root: !!js dshHomePath('sessions')` in the
- * shipped composition).
- * @returns the sessions root directory.
- */
-function sessionsRoot() {
-  return join(harnessHome(), 'sessions')
-}
-
-/**
  * The projection cache stores one `<sessionId>.json` per Session; a stale
  * entry is harmless but it is part of the Session's footprint.
  * @param id - session id.
@@ -52,67 +42,14 @@ function projectionCacheFile(id) {
 }
 
 /**
- * Encode one raw string as a single safe path segment, exactly as the JSONL
- * backend does before touching the filesystem. Session ids are normally
- * already safe; this keeps traversal impossible for anything else.
- * @param raw - non-empty raw segment.
- * @returns the encoded segment.
- */
-function encodeSegment(raw) {
-  if (raw === '.') return '~002E'
-  if (raw === '..') return '~002E~002E'
-  let out = ''
-  for (let index = 0; index < raw.length; index += 1) {
-    const code = raw.charCodeAt(index)
-    const character = String.fromCharCode(code)
-    if (character !== '~' && /^[A-Za-z0-9._-]$/.test(character)) out += character
-    else out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
-  }
-  return out
-}
-
-/**
- * Find every stored directory owned by one Session. A Session dir sits one
- * level below its project key, and the same id appears under exactly one
- * project key, so scanning the root avoids duplicating the backend's private
- * project-key encoding.
- * @param root - sessions root.
+ * Drop one Session's projection-cache entry after its stored history is gone.
+ * The official deletion owns the log directory; the cache lives in a separate
+ * domain and is not covered by it. An unsafe id never reaches the filesystem.
  * @param id - session id.
- * @returns absolute directory paths (usually zero or one).
  */
-async function findSessionDirs(root, id) {
-  let entries
-  try {
-    entries = await readdir(root, { withFileTypes: true })
-  } catch {
-    return []
-  }
-  const segment = encodeSegment(id)
-  const dirs = []
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue
-    const candidate = join(root, entry.name, segment)
-    try {
-      if ((await stat(candidate)).isDirectory()) dirs.push(candidate)
-    } catch {
-      /* not this project's copy */
-    }
-  }
-  return dirs
-}
-
-/**
- * Remove one stored Session: its log directory (and every artifact beside the
- * log) plus its projection-cache entry.
- * @param root - sessions root.
- * @param id - session id.
- * @returns the number of directories removed.
- */
-async function removeStoredSession(root, id) {
-  const dirs = await findSessionDirs(root, id)
-  for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 2 })
+async function removeProjectionCache(id) {
+  if (!SAFE_ID.test(id)) return
   await rm(projectionCacheFile(id), { force: true }).catch(() => {})
-  return dirs.length
 }
 
 /**
@@ -148,18 +85,19 @@ function selectTargets(archived, requested) {
 }
 
 /**
- * Collect the subagent Sessions recorded beneath the given roots. Only
- * `origin: 'subagent'` children are owned by their parent Session; a fork
- * carries its own user history and is left alone.
+ * Collect the Sessions a permanent deletion removes beneath the given roots:
+ * children whose `origin` is `subagent` or `side`, walked through
+ * `parentSession`. Ordinary forks carry their own user history and stay out;
+ * the rule mirrors the registry's own deletion set.
  * @param snapshots - stored Session snapshots.
  * @param roots - Session ids whose descendants are wanted.
  * @returns descendant ids in breadth-first order.
  */
-function subagentDescendants(snapshots, roots) {
+function deletionDescendants(snapshots, roots) {
   const children = new Map()
   for (const snapshot of snapshots) {
     const header = snapshot.header
-    if (header.origin !== 'subagent') continue
+    if (header.origin !== 'subagent' && header.origin !== 'side') continue
     const parent = header.parentSession
     if (parent === undefined) continue
     const key = String(parent)
@@ -192,59 +130,17 @@ async function collectPlan(ctx, requestedIds) {
   const ids = requireIds(requestedIds)
   const registry = ctx.get('workspaceRegistry')
   if (registry === undefined) throw new Error('the workspace registry is unavailable in this profile')
+  if (typeof registry.deleteSession !== 'function') {
+    throw new Error('this session registry does not support permanent session deletion (requires DSH 0.4+)')
+  }
   const persistence = ctx.get('sessionPersistence')
   if (persistence === undefined) throw new Error('session storage is unavailable in this profile')
   const archived = registry.archivedSessionIds.map(String)
   const { targets, ignored } = selectTargets(archived, ids)
   const snapshots = await persistence.list()
-  const live = new Set((ctx.get('sessions')?.list() ?? []).map((session) => String(session.id)))
-  const running = new Set()
-  for (const id of live) {
-    if (await isSessionRunning(ctx, id)) running.add(id)
-  }
   const families = new Map()
-  for (const target of targets) families.set(target, subagentDescendants(snapshots, [target]))
-  return { registry, persistence, archived, targets, families, ignored, live, running }
-}
-
-/**
- * Whether a live Session still has work in flight.
- *
- * Asked the way archival admission asks: the composed `workspace/session-activity`
- * providers report one entry per activity — a turn, an approval wait, an answer
- * wait — only while work remains, so an empty answer means the Session is
- * merely loaded. DSH 0.3.x still has no per-Session close API, so such a
- * resident Session stays in memory until the app exits; removing its log
- * underneath it could let a later flush write it back.
- * @param ctx - plugin context.
- * @param sessionId - live Session id.
- * @returns whether work is still running; a failed query refuses conservatively.
- */
-async function isSessionRunning(ctx, sessionId) {
-  try {
-    const activities = await ctx.waterfall('workspace/session-activity', { sessionId }, async () => [])
-    return Array.isArray(activities) && activities.length > 0
-  } catch {
-    return true
-  }
-}
-
-/**
- * Why a Session blocks its own deletion.
- *
- * Two states refuse a delete, and they are not the same thing: `running` when
- * the Session still has work in flight, `resident` when the Host merely keeps
- * the Session loaded in this process. A resident Session is refused too because
- * the Host holds its log in memory; the caller must restart the app to release
- * it.
- * @param plan - the collected plan.
- * @param id - Session id.
- * @returns the blocking reason, or undefined when the log is free to remove.
- */
-function blockingReason(plan, id) {
-  if (plan.running.has(id)) return 'running'
-  if (plan.live.has(id)) return 'resident'
-  return undefined
+  for (const target of targets) families.set(target, deletionDescendants(snapshots, [target]))
+  return { registry, persistence, archived, targets, families, ignored }
 }
 
 /**
@@ -255,93 +151,50 @@ function blockingReason(plan, id) {
  */
 export async function previewArchivedSessions(ctx, requestedIds) {
   const plan = await collectPlan(ctx, requestedIds)
-  let subagents = 0
-  let running = 0
-  let resident = 0
+  let descendants = 0
   for (const target of plan.targets) {
-    const family = [target, ...(plan.families.get(target) ?? [])]
-    subagents += family.length - 1
-    for (const id of family) {
-      const reason = blockingReason(plan, id)
-      if (reason === 'running') running += 1
-      else if (reason === 'resident') resident += 1
-    }
+    descendants += (plan.families.get(target) ?? []).length
   }
   return {
     archived: plan.archived.length,
     targets: plan.targets.length,
-    subagents,
-    running,
-    resident,
+    descendants,
     ignored: plan.ignored,
   }
 }
 
 /**
- * Permanently delete archived Sessions (and their subagent logs).
+ * Permanently delete archived Sessions through the registry's own deletion:
+ * it stops and releases live Sessions, removes the Session and its subagent
+ * and side-conversation descendants, and updates the workspace accounting and
+ * archive set. The projection cache is cleaned here afterwards.
  *
- * A Session whose Agent is running is refused, and so is a Session the Host
- * still holds in memory from this app run (`resident`): the app must restart
- * to release it. Nothing is written for a refused Session. A stored log that
- * is already gone is treated as already deleted, and its registry entries are
- * still cleaned up.
  * @param ctx - plugin context.
  * @param requestedIds - normalized requested ids.
  * @returns the per-id outcome.
  */
 export async function deleteArchivedSessions(ctx, requestedIds) {
   const plan = await collectPlan(ctx, requestedIds)
-  const root = sessionsRoot()
   const deleted = []
-  const subagentsDeleted = []
+  const descendantsDeleted = []
   const skipped = []
   const failed = []
 
   for (const target of plan.targets) {
-    const family = [target, ...(plan.families.get(target) ?? [])]
-    const blocked = family.map((id) => blockingReason(plan, id)).filter((reason) => reason !== undefined)
-    if (blocked.length > 0) {
-      skipped.push({ id: target, reason: blocked.includes('running') ? 'running' : 'resident' })
-      continue
-    }
-    const removedHere = []
-    let failure
-    for (const id of family) {
-      if (!SAFE_ID.test(id)) {
-        failure = `refusing unsafe session id ${JSON.stringify(id)}`
-        break
-      }
-      try {
-        await removeStoredSession(root, id)
-        const remaining = await plan.persistence.stat(id)
-        if (remaining !== undefined) throw new Error('the stored log is still present after removal')
-        removedHere.push(id)
-      } catch (error) {
-        failure = error instanceof Error ? error.message : String(error)
-        break
-      }
-    }
-    if (failure !== undefined) {
-      failed.push({ id: target, error: failure })
+    let gone
+    try {
+      gone = (await plan.registry.deleteSession(target)).map(String)
+      if (!gone.includes(target)) throw new Error('the registry did not report the session as deleted')
+    } catch (error) {
+      failed.push({ id: target, error: error instanceof Error ? error.message : String(error) })
       continue
     }
     deleted.push(target)
-    for (const id of removedHere) if (id !== target) subagentsDeleted.push(id)
-  }
-
-  if (deleted.length > 0) {
-    const gone = new Set(deleted)
-    for (const workspace of plan.registry.list()) {
-      for (const id of [...gone]) {
-        if (!workspace.sessionIds.includes(id)) continue
-        if (typeof workspace.detachSession === 'function') await workspace.detachSession(id)
-      }
-    }
-    for (const id of deleted) await plan.registry.unarchiveSession(id)
-    // `api-session/removed` is the forwarded Host event the Client catalog
-    // already listens to; announcing each removal drops the row immediately
-    // instead of waiting for the next full Session-list pull.
-    for (const id of [...deleted, ...subagentsDeleted]) {
+    for (const id of gone) {
+      if (id !== target) descendantsDeleted.push(id)
+      await removeProjectionCache(id)
+      // The Client catalog drops a row on `api-session/removed`; a cold
+      // deletion emits no session disposal, so announce it for every id gone.
       try {
         ctx.emit('api-session/removed', id)
       } catch {
@@ -352,7 +205,7 @@ export async function deleteArchivedSessions(ctx, requestedIds) {
 
   return {
     deleted,
-    subagentsDeleted,
+    descendantsDeleted,
     skipped,
     failed,
     ignored: plan.ignored,
@@ -479,7 +332,7 @@ export function apply(ctx) {
         toolCtx.tools.register({
           name: 'delete_archived_sessions',
           description:
-            'Permanently delete ONE archived session from disk and from the workspace registry. sessionId is required and must be the exact id the user provided — this tool never deletes every archived session at once, and an id must never be guessed. Only archived sessions can be deleted: a session whose agent is running is refused, and so is a session this app still holds in memory (the user must restart the app to release it); an id that is not archived is ignored. Subagent session logs recorded beneath the session are deleted with it; forks and other sessions are never touched. This is irreversible.',
+            'Permanently delete ONE archived session, using DSH\'s own session deletion. sessionId is required and must be the exact id the user provided — this tool never deletes every archived session at once, and an id must never be guessed. Only archived sessions can be deleted; an id that is not archived is ignored. A running or loaded session is stopped and released first. Subagent and side-conversation session logs beneath the session are deleted with it; forks and other sessions are never touched. This is irreversible.',
           parameters: {
             type: 'object',
             additionalProperties: false,
@@ -497,7 +350,7 @@ export function apply(ctx) {
               additionalProperties: false,
               properties: {
                 deleted: { type: 'array', items: { type: 'string' } },
-                subagentsDeleted: { type: 'array', items: { type: 'string' } },
+                descendantsDeleted: { type: 'array', items: { type: 'string' } },
                 skipped: {
                   type: 'array',
                   items: {
@@ -524,7 +377,7 @@ export function apply(ctx) {
               },
             },
             render(_args, value) {
-              const lines = [`Deleted ${value.deleted.length} archived session(s) and ${value.subagentsDeleted.length} subagent log(s).`]
+              const lines = [`Deleted ${value.deleted.length} archived session(s) and ${value.descendantsDeleted.length} subagent/side-conversation log(s).`]
               if (value.skipped.length > 0) lines.push(`Skipped: ${value.skipped.map((entry) => `${entry.id} (${entry.reason})`).join(', ')}`)
               if (value.failed.length > 0) lines.push(`Failed: ${value.failed.map((entry) => `${entry.id} (${entry.error})`).join(', ')}`)
               if (value.ignored.length > 0) lines.push(`Not archived, left untouched: ${value.ignored.join(', ')}`)
